@@ -1,0 +1,4 @@
+# Test fixtures are binary archives; never convert their line endings.
+test/fixtures/*.lz binary
+test/fixtures/*.zip binary
+test/fixtures/*.bin binary
