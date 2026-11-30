@@ -8,6 +8,8 @@ const yauzl = require('yauzl');
 const tar = require('tar-fs');
 const { spawn } = require('child_process');
 const fse = require('fs-extra');
+const { pipeline } = require('stream/promises');
+const { selectClientAsset, extractClientArchive, verifyClientInstall } = require('./clientInstaller');
 
 const store = new Store();
 
@@ -601,8 +603,7 @@ function watchAllInstanceMods() {
 
 async function downloadAndExtractClient(versionTag, instancePath, reportProgress = () => {}) {
     const releaseUrl = `https://api.github.com/repos/OpenStarbound/OpenStarbound/releases/tags/${versionTag}`;
-    const tempDir = app.getPath('temp');
-    const downloadPath = path.join(tempDir, `openstarbound-${versionTag}.zip`);
+    let downloadDir = null;
 
     try {
         console.log(`Fetching release info for ${versionTag}...`);
@@ -610,23 +611,16 @@ async function downloadAndExtractClient(versionTag, instancePath, reportProgress
         const response = await axios.get(releaseUrl);
         const release = response.data;
 
-        let asset;
-        if (process.platform === 'win32') {
-            asset = release.assets.find(a => a.name.toLowerCase().includes('windows') && a.name.toLowerCase().includes('client'));
-            if (!asset) throw new Error(`No Windows client asset found in release ${versionTag}.`);
-        } else if (process.platform === 'darwin') {
-            const arch = process.arch; // 'arm64' for Apple Silicon, 'x64' for Intel
-            asset = release.assets.find(a =>
-                a.name.toLowerCase().includes('macos') &&
-                a.name.toLowerCase().includes('client') &&
-                a.name.toLowerCase().includes(arch === 'arm64' ? 'silicon' : 'intel')
-            );
-            if (!asset) throw new Error(`No macOS client asset found for ${arch} in release ${versionTag}.`);
-        }
-        else { // linux
-            asset = release.assets.find(a => a.name.toLowerCase().includes('linux') && a.name.toLowerCase().includes('client'));
-            if (!asset) throw new Error(`No Linux client asset found in release ${versionTag}.`);
-        }
+        const asset = selectClientAsset(release.assets, {
+            platform: process.platform,
+            arch: process.arch,
+            versionTag
+        });
+
+        // Each install downloads into its own folder, because OpenStarbound
+        // reuses the same asset names across releases.
+        downloadDir = await fs.promises.mkdtemp(path.join(app.getPath('temp'), 'starbase-client-'));
+        const downloadPath = path.join(downloadDir, path.basename(asset.name));
 
         console.log(`Downloading ${asset.name}...`);
         reportProgress({ phase: 'download', message: `Starting ${asset.name}…`, percent: 0, bytes: 0, totalBytes: Number(asset.size) || 0 });
@@ -652,116 +646,17 @@ async function downloadAndExtractClient(versionTag, instancePath, reportProgress
                 });
             }
         });
-        const writer = fs.createWriteStream(downloadPath);
-        assetResponse.data.pipe(writer);
-        await new Promise((resolve, reject) => {
-            writer.on('finish', resolve);
-            writer.on('error', reject);
-            assetResponse.data.on('error', reject);
-        });
-
-        console.log('Download complete. Extracting zip...');
-        reportProgress({ phase: 'extract', message: 'Download complete. Extracting game files…', percent: 100, indeterminate: true });
-        if (process.platform === 'win32') {
-            await new Promise((resolve, reject) => {
-                yauzl.open(downloadPath, { lazyEntries: true }, (err, zipfile) => {
-                    if (err) return reject(err);
-                    zipfile.readEntry();
-                    zipfile.on('entry', (entry) => {
-                        // Extract all files, but specifically look for starbound.exe to determine the base path
-                        const targetPath = path.join(instancePath, entry.fileName.replace(/^OpenStarbound-Client-Windows\//, ''));
-                        if (/\/$/.test(entry.fileName)) {
-                            // Directory
-                            fse.ensureDirSync(targetPath);
-                            zipfile.readEntry();
-                        } else {
-                            // File
-                            zipfile.openReadStream(entry, (err, readStream) => {
-                                if (err) return reject(err);
-                                fse.ensureDirSync(path.dirname(targetPath)); // Ensure directory exists
-                                const writeStream = fs.createWriteStream(targetPath);
-                                readStream.pipe(writeStream);
-                                writeStream.on('finish', () => zipfile.readEntry());
-                                writeStream.on('error', reject);
-                            });
-                        }
-                    });
-                    zipfile.on('end', () => {
-                        console.log('Windows client extraction complete.');
-                        resolve();
-                    });
-                    zipfile.on('error', reject);
-                });
-            });
-        } else if (process.platform === 'darwin') { // macOS extraction
-            await new Promise((resolve, reject) => {
-                yauzl.open(downloadPath, { lazyEntries: true }, (err, zipfile) => {
-                    if (err) return reject(err);
-                    zipfile.readEntry();
-                    zipfile.on('entry', (entry) => {
-                        if (entry.fileName.includes('client.tar')) {
-                            console.log('Found client.tar. Extracting tarball...');
-                            zipfile.openReadStream(entry, (err, readStream) => {
-                                if (err) return reject(err);
-                                const extract = tar.extract(instancePath, {
-                                    map: (header) => {
-                                        header.name = header.name.replace(/^client_distribution\//, '');
-                                        return header;
-                                    }
-                                });
-                                readStream.pipe(extract);
-                                extract.on('finish', () => {
-                                    console.log('macOS client extraction complete.');
-                                    zipfile.close();
-                                    resolve();
-                                });
-                                extract.on('error', reject);
-                            });
-                        } else {
-                            zipfile.readEntry();
-                        }
-                    });
-                    zipfile.on('end', () => {
-                        // This might be reached if client.tar is not found
-                    });
-                });
-            });
-        } else { // Linux extraction
-            await new Promise((resolve, reject) => {
-                yauzl.open(downloadPath, { lazyEntries: true }, (err, zipfile) => {
-                    if (err) return reject(err);
-                    zipfile.readEntry();
-                    zipfile.on('entry', (entry) => {
-                        if (entry.fileName.includes('client.tar')) {
-                            console.log('Found client.tar. Extracting tarball...');
-                            zipfile.openReadStream(entry, (err, readStream) => {
-                                if (err) return reject(err);
-                                const extract = tar.extract(instancePath, {
-                                    map: (header) => {
-                                        header.name = header.name.replace(/^client_distribution\//, '');
-                                        return header;
-                                    }
-                                });
-                                readStream.pipe(extract);
-                                extract.on('finish', () => {
-                                    console.log('Linux client extraction complete.');
-                                    zipfile.close();
-                                    resolve();
-                                });
-                                extract.on('error', reject);
-                            });
-                        } else {
-                            zipfile.readEntry();
-                        }
-                    });
-                    zipfile.on('end', () => {
-                        // This might be reached if client.tar is not found
-                    });
-                });
-            });
+        await pipeline(assetResponse.data, fs.createWriteStream(downloadPath));
+        if (totalBytes && downloadedBytes !== totalBytes) {
+            throw new Error(`The download of ${asset.name} was incomplete (${downloadedBytes} of ${totalBytes} bytes). Please try again.`);
         }
 
-        fs.unlinkSync(downloadPath); // Clean up the downloaded zip
+        console.log(`Download complete. Extracting ${asset.name}...`);
+        reportProgress({ phase: 'extract', message: 'Download complete. Extracting game files…', percent: 100, indeterminate: true });
+        await extractClientArchive(downloadPath, instancePath, asset.name);
+        verifyClientInstall(instancePath, process.platform);
+        console.log('Client extraction complete.');
+
         reportProgress({ phase: 'configure', message: 'Game files extracted. Finishing setup…', percent: 100, indeterminate: false });
         return instancePath;
 
@@ -769,8 +664,11 @@ async function downloadAndExtractClient(versionTag, instancePath, reportProgress
         console.error('Failed to download and extract client:', error);
         reportProgress({ phase: 'error', message: error.message, percent: 0, indeterminate: false });
         dialog.showErrorBox('Client Download Failed', error.message);
-        if (fs.existsSync(downloadPath)) fs.unlinkSync(downloadPath); // Cleanup on error
         return null;
+    } finally {
+        if (downloadDir) {
+            await fse.remove(downloadDir).catch(error => console.error(`Failed to remove ${downloadDir}:`, error));
+        }
     }
 }
 

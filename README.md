@@ -38,6 +38,12 @@ cd Starbase
 npm install
 ```
 
+To run the automated tests (they also run on every pull request):
+
+```bash
+npm test
+```
+
 ### 3. Build the Application
 
 To build the application, you can use `electron-builder`. A `prebuild.js` script is used to handle the embedding of the Steam Web API Key, ensuring it's included in the compiled application without being exposed in plain text.
